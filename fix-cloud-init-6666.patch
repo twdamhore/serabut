@@ -1,0 +1,68 @@
+diff --git a/cloudinit/stages.py b/cloudinit/stages.py
+index 5abb19a..33ea285 100644
+--- a/cloudinit/stages.py
++++ b/cloudinit/stages.py
+@@ -500,6 +500,16 @@ class Init:
+         iid_fn = os.path.join(dp, "instance-id")
+ 
+         previous_iid = self.previous_iid()
++        # Persist the previous_iid to the run directory so that
++        # subsequent stages within this boot (e.g., Network stage)
++        # can read the original value even after the persistent
++        # instance-id file is overwritten below. The run directory
++        # (/run/cloud-init/) is cleared on reboot, so this value
++        # is always correct for the current boot cycle.
++        util.write_file(
++            os.path.join(self.paths.run_dir, "previous-instance-id"),
++            "%s\n" % previous_iid,
++        )
+         util.write_file(iid_fn, "%s\n" % iid)
+         util.write_file(self.paths.get_runpath("instance_id"), "%s\n" % iid)
+         util.write_file(
+@@ -536,12 +546,30 @@ class Init:
+         if self._previous_iid is not None:
+             return self._previous_iid
+ 
+-        dp = self.paths.get_cpath("data")
+-        iid_fn = os.path.join(dp, "instance-id")
++        # First, check the run directory for a value persisted by an
++        # earlier boot stage (e.g., Local stage). This is necessary
++        # because _reflect_cur_instance() overwrites the persistent
++        # instance-id file with the current IID during the Local
++        # stage, which would cause the Network stage to incorrectly
++        # see the instance as "not new" on first boot.
++        # See: https://github.com/canonical/cloud-init/issues/6666
++        run_prev_iid_fn = os.path.join(
++            self.paths.run_dir, "previous-instance-id"
++        )
+         try:
+-            self._previous_iid = util.load_text_file(iid_fn).strip()
++            self._previous_iid = util.load_text_file(
++                run_prev_iid_fn
++            ).strip()
+         except Exception:
+-            self._previous_iid = NO_PREVIOUS_INSTANCE_ID
++            # Fall back to the persistent data directory. This is the
++            # path taken during the first stage of a boot (before
++            # _reflect_cur_instance writes to the run directory).
++            dp = self.paths.get_cpath("data")
++            iid_fn = os.path.join(dp, "instance-id")
++            try:
++                self._previous_iid = util.load_text_file(iid_fn).strip()
++            except Exception:
++                self._previous_iid = NO_PREVIOUS_INSTANCE_ID
+ 
+         LOG.debug("previous iid found to be %s", self._previous_iid)
+         return self._previous_iid
+@@ -549,8 +577,9 @@ class Init:
+     def is_new_instance(self):
+         """Return true if this is a new instance.
+ 
+-        If datasource has already been initialized, this will return False,
+-        even on first boot.
++        Compares the previous instance ID (from before this boot) against
++        the current datasource's instance ID. Returns True if there was
++        no previous instance or if the instance ID has changed.
+         """
+         previous = self.previous_iid()
+         return (
